@@ -13,7 +13,10 @@ from news_fetch import (
   request_news_page, 
   page_to_news_json_list, 
   add_news_embeddings, 
-  predict_scores_for_fetched_news
+  predict_scores_for_fetched_news,
+  select_relevant_news_ids,
+  request_selected_news_bodies,
+  ResponsesAPIError,
 )
 from ui import get_fetch_until, repl_loop
 from common import clamp, embedding_columns
@@ -53,7 +56,9 @@ if __name__ == "__main__":
   add_datetime_to_news(raw_news_list)
   displaying_news_list = pd.DataFrame([
     {
+      'canonical': news['canonical'],
       'name': news['title'].strip(),
+      'publishTime': news['publishTime'],
       'score': 0,
       'isotime': news['isotime'],
       'user_validated_score': False,
@@ -79,7 +84,33 @@ if __name__ == "__main__":
     ascending=[False, False],
     kind='stable',
   )
+  print("Getting user summary query...")
+  user_preference = 'Get today\'s E20 gas price and gold bar buy/sell prices'
+  current_time = datetime.datetime.now().astimezone().isoformat()
+  responses_error, selected_news_urls = select_relevant_news_ids(
+    displaying_news_list,
+    query=user_preference,
+    current_time=current_time,
+  )
+  if responses_error == ResponsesAPIError.OK:
+    print('Selected news URLs:', selected_news_urls)
+    body_error, response_text = request_selected_news_bodies(
+      raw_news_list,
+      selected_news_urls,
+      query=user_preference,
+      current_time=current_time,
+    )
+    if body_error == ResponsesAPIError.OK:
+      print(response_text)
+    else:
+      print(term.white_on_red(f'Article body Responses API request failed: {body_error.name}'))
+  else:
+    print(term.white_on_red(f'News selection Responses API request failed: {responses_error.name}'))
+
+  # Canonical URLs are only used for the Responses API lookup, not saved in news.csv.
+  displaying_news_list = displaying_news_list.drop(columns=['canonical', 'publishTime'])
   
+  input("press enter")
   with term.cbreak():
     frames_per_second = 30
     repl_loop(

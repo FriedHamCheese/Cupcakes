@@ -4,6 +4,7 @@ import bs4
 import certifi
 import pandas as pd
 import requests
+from openai import OpenAI
 from sklearn.ensemble import GradientBoostingClassifier
 from sklearn.metrics import f1_score
 
@@ -17,9 +18,15 @@ import os
 
 NewsElement = dict[str, Any]
 def is_NewsElement_compatible(obj) -> bool:
-  type_ok = isinstance(obj['id'], int) and isinstance(obj['title'], str) and isinstance(obj['publishTime'], str)
+  type_ok = (
+    isinstance(obj.get('id'), int)
+    and isinstance(obj.get('title'), str)
+    and isinstance(obj.get('publishTime'), str)
+    and isinstance(obj.get('canonical'), str)
+    and bool(obj['canonical'].strip())
+  )
   if not type_ok: return False
-  return obj['id'] > 0
+  return obj['id'] > 0 and bool(obj['canonical'].strip())
 
 
 class NewsFetchError(Enum):
@@ -41,6 +48,126 @@ class EmbeddingError(Enum):
   REQUEST_ERROR = 2
   RESPONSE_JSON_ERROR = 3
   RESPONSE_DATA_ERROR = 4
+
+class ResponsesAPIError(Enum):
+  OK = 0
+  REQUEST_ERROR = 1
+  RESPONSE_ERROR = 2
+
+def get_response_text(response_json: Any) -> str | None:
+  """Extract generated text from a Responses API JSON object."""
+  if not isinstance(response_json, dict):
+    return None
+  if isinstance(response_json.get('output_text'), str):
+    return response_json['output_text']
+  try:
+    return ''.join(
+      item['text']
+      for output in response_json['output']
+      for item in output['content']
+      if item.get('type') == 'output_text' and isinstance(item.get('text'), str)
+    )
+  except (KeyError, TypeError):
+    return None
+
+def request_news_page(url: str) -> requests.Response:
+  return requests.get(
+    url,
+    headers={"user-agent": "Chrome/158.0.0.0 (Windows NT 10.0; Win64; x64)"},
+    timeout=2.0,
+    verify=certifi.where(),
+    stream=True,
+  )
+
+def fetch_news_body(
+  canonical: str,
+  request: Callable[[str], requests.Response] = request_news_page,
+) -> str:
+  """Fetch a canonical article URL and extract its article-content div text."""
+  response = request(canonical)
+  response.raise_for_status()
+  article = bs4.BeautifulSoup(response.text, 'html.parser').find(
+    'div', class_='__item_article-content'
+  )
+  return article.get_text(' ', strip=True) if article is not None else ''
+
+def select_relevant_news_ids(
+  displaying_news_list: pd.DataFrame,
+  query: str = 'Get gas prices and gold prices',
+  current_time: str | None = None,
+  client: Any | None = None,
+  model: str = 'gpt-4.1-mini',
+) -> tuple[ResponsesAPIError, list[str]]:
+  """Ask which displayed stories concern gas and gold prices; embeddings are omitted."""
+  if 'canonical' not in displaying_news_list.columns or 'name' not in displaying_news_list.columns:
+    return ResponsesAPIError.RESPONSE_ERROR, []
+  if client is None:
+    try:
+      client = OpenAI()
+    except Exception:
+      return ResponsesAPIError.REQUEST_ERROR, []
+  candidates = displaying_news_list[['canonical', 'name']].to_dict(orient='records')
+  if current_time is None:
+    current_time = datetime.datetime.now().astimezone().isoformat()
+  try:
+    response = client.responses.create(
+      model=model,
+      input=[
+        {'role': 'system', 'content': 'Select news that may help with the user preference. Return only a JSON object with a "urls" array containing the canonical URL strings of matching stories.'},
+        {'role': 'user', 'content': json.dumps({'preference': query, 'current_time': current_time, 'news': candidates}, ensure_ascii=False)},
+      ],
+      text={'format': {'type': 'json_object'}},
+    )
+    response_text = response.output_text
+    parsed = json.loads(response_text) if response_text is not None else None
+    urls = parsed.get('urls') if isinstance(parsed, dict) else parsed
+    if not isinstance(urls, list) or any(not isinstance(item, str) for item in urls):
+      return ResponsesAPIError.RESPONSE_ERROR, []
+    known_urls = set(displaying_news_list['canonical'].tolist())
+    return ResponsesAPIError.OK, [item for item in urls if item in known_urls]
+  except Exception:
+    return ResponsesAPIError.RESPONSE_ERROR, []
+
+def request_selected_news_bodies(
+  news_list: list[NewsElement],
+  selected_urls: list[str],
+  query: str = 'Get gas prices and gold prices',
+  current_time: str | None = None,
+  client: Any | None = None,
+  model: str = 'gpt-4.1-mini',
+) -> tuple[ResponsesAPIError, str]:
+  """Send scraped bodies for selected IDs and return the model's response text."""
+  if client is None:
+    try:
+      client = OpenAI()
+    except Exception:
+      return ResponsesAPIError.REQUEST_ERROR, ''
+  selected = []
+  if current_time is None:
+    current_time = datetime.datetime.now().astimezone().isoformat()
+  selected_url_set = set(selected_urls)
+  for item in news_list:
+    if item.get('canonical') not in selected_url_set:
+      continue
+    try:
+      article_text = fetch_news_body(item['canonical'])
+    except requests.RequestException:
+      article_text = ''
+    selected.append({'canonical': item['canonical'], 'title': item['title'], 'body': article_text})
+  try:
+    response = client.responses.create(
+      model=model,
+      input=[
+        {'role': 'system', 'content': 'Summarize information in these articles that may help with the user preference. Keep the summary short, prefer quiet when data is not available.'},
+        {'role': 'user', 'content': json.dumps({'preference': query, 'current_time': current_time, 'articles': selected}, ensure_ascii=False)},
+      ],
+    )
+    result = response.output_text
+    if result is None:
+      return ResponsesAPIError.RESPONSE_ERROR, ''
+    return ResponsesAPIError.OK, result
+  except Exception:
+    return ResponsesAPIError.RESPONSE_ERROR, ''
 
 def news_fetch(
   url: str,
@@ -113,15 +240,6 @@ def news_fetch(
 
   return NewsFetchError.OK, raw_news_list
 #news_fetch()
-
-def request_news_page(url: str) -> requests.Response:
-  return requests.get(
-    url,
-    headers={"user-agent": "Chrome/158.0.0.0 (Windows NT 10.0; Win64; x64)"},
-    timeout=2.0,
-    verify=certifi.where(),
-    stream=True,
-  )
 
 def extract_news_json_from_page(body: str) -> dict[str, Any] | None:
   html_doc = bs4.BeautifulSoup(body, 'html.parser')
