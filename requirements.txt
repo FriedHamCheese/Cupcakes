@@ -1,0 +1,6 @@
+beautifulsoup4
+blessed
+certifi
+pandas
+requests
+scikit-learn
