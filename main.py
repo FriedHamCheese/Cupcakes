@@ -87,6 +87,7 @@ if __name__ == "__main__":
   print("Getting user summary query...")
   user_preference = 'Get today\'s E20 gas price and gold bar buy/sell prices'
   current_time = datetime.datetime.now().astimezone().isoformat()
+  response_lines: list[str] = []
   responses_error, selected_news_urls = select_relevant_news_ids(
     displaying_news_list,
     query=user_preference,
@@ -102,6 +103,7 @@ if __name__ == "__main__":
     )
     if body_error == ResponsesAPIError.OK:
       print(response_text)
+      response_lines = response_text.splitlines()
     else:
       print(term.white_on_red(f'Article body Responses API request failed: {body_error.name}'))
   else:
@@ -110,13 +112,13 @@ if __name__ == "__main__":
   # Canonical URLs are only used for the Responses API lookup, not saved in news.csv.
   displaying_news_list = displaying_news_list.drop(columns=['canonical', 'publishTime'])
   
-  input("press enter")
   with term.cbreak():
-    frames_per_second = 30
+    frames_per_second = 2000
     repl_loop(
       term, 
       displaying_news_list, 
-      lambda term : term.inkey(timeout=1/frames_per_second), 
+      lambda term : term.inkey(timeout=0.1), 
       save_news_csv,
-      dataframe_from_csv
+      dataframe_from_csv,
+      side_lines=response_lines,
     )
