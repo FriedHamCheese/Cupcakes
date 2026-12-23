@@ -84,30 +84,23 @@ if __name__ == "__main__":
     ascending=[False, False],
     kind='stable',
   )
+  candidate_news_list = displaying_news_list.copy()
   print("Getting user summary query...")
-  user_preference = 'Get today\'s E20 gas price and gold bar buy/sell prices'
-  current_time = datetime.datetime.now().astimezone().isoformat()
   response_lines: list[str] = []
-  responses_error, selected_news_urls = select_relevant_news_ids(
-    displaying_news_list,
-    query=user_preference,
-    current_time=current_time,
-  )
-  if responses_error == ResponsesAPIError.OK:
-    print('Selected news URLs:', selected_news_urls)
-    body_error, response_text = request_selected_news_bodies(
-      raw_news_list,
-      selected_news_urls,
-      query=user_preference,
-      current_time=current_time,
+
+  def update_summary(query: str) -> list[str]:
+    current_time = datetime.datetime.now().astimezone().isoformat()
+    selection_error, selected_urls = select_relevant_news_ids(
+      candidate_news_list, query=query, current_time=current_time,
     )
-    if body_error == ResponsesAPIError.OK:
-      print(response_text)
-      response_lines = response_text.splitlines()
-    else:
-      print(term.white_on_red(f'Article body Responses API request failed: {body_error.name}'))
-  else:
-    print(term.white_on_red(f'News selection Responses API request failed: {responses_error.name}'))
+    if selection_error != ResponsesAPIError.OK:
+      return [f'News selection failed: {selection_error.name}']
+    body_error, response_text = request_selected_news_bodies(
+      raw_news_list, selected_urls, query=query, current_time=current_time,
+    )
+    if body_error != ResponsesAPIError.OK:
+      return [f'Article summary failed: {body_error.name}']
+    return response_text.splitlines()
 
   # Canonical URLs are only used for the Responses API lookup, not saved in news.csv.
   displaying_news_list = displaying_news_list.drop(columns=['canonical', 'publishTime'])
@@ -120,5 +113,5 @@ if __name__ == "__main__":
       lambda term : term.inkey(timeout=0.1), 
       save_news_csv,
       dataframe_from_csv,
-      side_lines=response_lines,
+      on_query_submit=update_summary,
     )

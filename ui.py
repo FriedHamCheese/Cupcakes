@@ -3,6 +3,7 @@ from csv_io import DisplayingNewsColumnTypeMismatch, correct_displaying_news_lis
 from blessed import Terminal
 import pandas as pd
 
+import time
 import datetime
 from typing import Callable, Any
 from zoneinfo import ZoneInfo
@@ -10,6 +11,8 @@ import textwrap
 from wcwidth import wcswidth
 from dataclasses import dataclass, field
 from enum import Enum
+import threading
+import queue
 
 class WindowFocus(Enum):
   NEWS = 0
@@ -72,14 +75,16 @@ class Window:
   def handle_key(self, key: Any) -> bool:
     key_name: str | None = getattr(key, 'name', None)
     if key_name == 'KEY_UP':
-      self.cursor_ypos = max(0, self.cursor_ypos - 1)
-      if self.cursor_ypos < self.start_print_at_line:
-        self.start_print_at_line = self.cursor_ypos
+      if self.cursor_ypos > 0:
+        self.cursor_ypos -= 1
+      elif self.start_print_at_line > 0:
+        self.start_print_at_line -= 1
       return True
     if key_name == 'KEY_DOWN':
-      self.cursor_ypos += 1
-      if self.cursor_ypos >= self.start_print_at_line + self.height:
-        self.start_print_at_line = self.cursor_ypos - self.height + 1
+      if self.cursor_ypos < self.height - 1:
+        self.cursor_ypos += 1
+      else:
+        self.start_print_at_line += 1
       return True
     return False
 
@@ -215,6 +220,7 @@ class NewsWindow(Window):
           return True
     return False
 
+
 class SummaryWindow(Window):
   @staticmethod
   def build_summary_line_buffer(state: SummaryState) -> list[str]:
@@ -229,6 +235,7 @@ class SummaryWindow(Window):
 
   def handle_key(self, key: Any) -> bool:
     return super().handle_key(key)
+
 
 class QueryWindow(Window):
   def __init__(self, state: QueryState, *, xpos: int, ypos: int, width: int, height: int):
@@ -263,32 +270,41 @@ def repl_loop(
   get_key: Callable[[Terminal], Any],
   save_news_csv: Callable[[str, pd.DataFrame, int, Callable[[str], pd.DataFrame]], None],
   read_old_news: Callable[[str], pd.DataFrame],
-  side_lines: list[str] | None = None,
-  on_query_submit: Callable[[str], None] | None = None,
+  on_query_submit: Callable[[str], list[str]],
   ) -> None:
   redraw = True
   
+  stop_query_worker = False
   focused_window = WindowFocus.NEWS
-  query_height = 3
+  query_height = 1
   LINE_FOR_TITLE = 1
   news_state = NewsState(displaying_news_list=displaying_news_list, term=term)
-  summary_state = SummaryState(lines=side_lines or [])
-  query_state = QueryState(on_submit=on_query_submit)
+  summary_state = SummaryState(lines=["Waiting for query..."])
+  query_requests: queue.Queue[str] = queue.Queue()
+  query_state = QueryState(on_submit=lambda s: query_requests.put(s))
+
   news_window = NewsWindow(news_state, xpos=0, ypos=LINE_FOR_TITLE, width=0, height=0)
   summary_window = SummaryWindow(summary_state, xpos=0, ypos=LINE_FOR_TITLE, width=0, height=0)
+  
+  def request_summary_loop() -> None:
+    while not stop_query_worker:
+      if query_requests.empty(): 
+        SECONDS_FOR_EMPTY_REQUEST = 0.1
+        time.sleep(SECONDS_FOR_EMPTY_REQUEST)
+        continue
+      query: str = query_requests.get()
+      summary_state.lines = ["Summarizing..."]
+      summary_state.lines = on_query_submit(query)
+
+  query_worker = threading.Thread(target=request_summary_loop, name='summary-query-worker')
+  query_worker.start()
+  query_state.on_submit = query_requests.put
   query_window = QueryWindow(query_state, xpos=0, ypos=0, width=0, height=query_height)
   query_window.cursor_xpos = len('Query: ')
+  query_requests.put("Get gas price of E20 and gold bar buy/sell price")
   
   def draw_screen() -> None:
     pane_width = max(1, int(term.width * 3/4))
-
-    sections = [
-      (name, score, is_open, color)
-      for (name, score, is_open), color in zip(
-        news_state.section_states, (term.white_on_green, term.white_on_orange, term.white_on_red)
-      )
-    ]
-    summary_state.lines = side_lines or []
 
     print(term.move_xy(0,0) + term.clear_eol + term.center(term.bold('Cupcakes')))
     
@@ -318,11 +334,11 @@ def repl_loop(
 
     focused: Window = (news_window, summary_window, query_window)[focused_window.value]
     if focused_window == WindowFocus.QUERY:
-      print(term.cursor_shape(1), end='')
+      term.cursor_shape(term.CursorShape.BLINKING_BAR)
     elif focused_window == WindowFocus.SUMMARY:
-      print(term.cursor_shape(2), end='')
+      term.cursor_shape(term.CursorShape.STEADY_BLOCK)
     else:
-      print(term.cursor_shape(0), end='')
+      term.cursor_shape(term.CursorShape.DEFAULT)
     print(
       term.move_xy(
         focused.xpos + focused.cursor_xpos,
@@ -344,6 +360,7 @@ def repl_loop(
       continue
     pressed_exit_key = not key.is_sequence and key == 'q' and focused_window != WindowFocus.QUERY
     if pressed_exit_key:
+      stop_query_worker = True
       displaying_news_list = displaying_news_list.drop(columns='user_validated_score')
       column_type_mismatches = correct_displaying_news_list_types(
         displaying_news_list,
@@ -353,7 +370,9 @@ def repl_loop(
         print(term.white_on_red(f"Cannot save news: {column_type_mismatches.value}"))
         continue
       print(term.clear + "Saving...", end='', flush=True)
-      save_news_csv('news.csv', displaying_news_list, 1024, read_old_news)
+      save_news_csv('news.csv', displaying_news_list, 128, read_old_news)
+      query_requests.put(None)
+      query_worker.join()
       return
     if focused_window == WindowFocus.NEWS:
       if news_window.handle_key(key):
