@@ -13,7 +13,10 @@ from news_fetch import (
   request_news_page, 
   page_to_news_json_list, 
   add_news_embeddings, 
-  predict_scores_for_fetched_news
+  predict_scores_for_fetched_news,
+  select_relevant_news_ids,
+  request_selected_news_bodies,
+  ResponsesAPIError,
 )
 from ui import get_fetch_until, repl_loop
 from common import clamp, embedding_columns
@@ -53,7 +56,9 @@ if __name__ == "__main__":
   add_datetime_to_news(raw_news_list)
   displaying_news_list = pd.DataFrame([
     {
+      'canonical': news['canonical'],
       'name': news['title'].strip(),
+      'publishTime': news['publishTime'],
       'score': 0,
       'isotime': news['isotime'],
       'user_validated_score': False,
@@ -79,13 +84,34 @@ if __name__ == "__main__":
     ascending=[False, False],
     kind='stable',
   )
+  candidate_news_list = displaying_news_list.copy()
+  print("Getting user summary query...")
+  response_lines: list[str] = []
+
+  def update_summary(query: str) -> list[str]:
+    current_time = datetime.datetime.now().astimezone().isoformat()
+    selection_error, selected_urls = select_relevant_news_ids(
+      candidate_news_list, query=query, current_time=current_time,
+    )
+    if selection_error != ResponsesAPIError.OK:
+      return [f'News selection failed: {selection_error.name}']
+    body_error, response_text = request_selected_news_bodies(
+      raw_news_list, selected_urls, query=query, current_time=current_time,
+    )
+    if body_error != ResponsesAPIError.OK:
+      return [f'Article summary failed: {body_error.name}']
+    return response_text.splitlines()
+
+  # Canonical URLs are only used for the Responses API lookup, not saved in news.csv.
+  displaying_news_list = displaying_news_list.drop(columns=['canonical', 'publishTime'])
   
   with term.cbreak():
-    frames_per_second = 30
+    frames_per_second = 2000
     repl_loop(
       term, 
       displaying_news_list, 
-      lambda term : term.inkey(timeout=1/frames_per_second), 
+      lambda term : term.inkey(timeout=0.1), 
       save_news_csv,
-      dataframe_from_csv
+      dataframe_from_csv,
+      on_query_submit=update_summary,
     )
