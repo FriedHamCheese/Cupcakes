@@ -1,0 +1,29 @@
+class FeedSource(enum.Enum):
+  UNKNOWN = 0
+  THAIRATH = 1
+  THAIRATH_MONEY = 2
+
+class FeedElement:
+  def __init__(self, ...member init):
+    #this is mostly for news title, but interface means coverage so xd
+    self.short_text: str
+    #this is uuidv4 byte encoded to base64, saves couple of tokens
+    self.uuid: str
+    self.url: str
+    self.publishedTime: numpy.datetime64[s]
+    self.feed_source; FeedSource
+
+#for each feed source as interface for fetch until mechanism,
+#thairath money and thairath use different page increment mechanism
+def news_fetch(
+  url: str,
+  #convert to datetime64[s] inside
+  fetch_until: datetime.datetime,
+  request_response,
+  parse_response: Callable[[str], tuple[NewsFetchError, list[FeedElement]]],
+  get_news_preview_page_response_body #from news_fetch, put to idk common.py
+  max_response_bytes: int,
+  context: Any
+) -> tuple[NewsFetchError, list[FeedElement]]
+
+- thairath specific specific stuff goes into its own folder/module, including original news_fetch, html->json and json->NewsElement

@@ -3,15 +3,13 @@ from zoneinfo import ZoneInfo
 import datetime
 
 import pandas as pd
+import numpy as np
 from blessed import Terminal
 
-from news_fetch import (
-  NewsElement,
-  NewsFetchError,
+from feed import FeedElement, NewsFetchError
+from fetchers.thairath import fetch_news, request_news_page
+from openai_tasks import (
   EmbeddingError,
-  news_fetch,
-  request_news_page, 
-  page_to_news_json_list, 
   add_news_embeddings, 
   predict_scores_for_fetched_news,
   select_relevant_news_ids,
@@ -22,17 +20,13 @@ from ui import get_fetch_until, repl_loop
 from common import clamp, embedding_columns
 from csv_io import save_news_csv, dataframe_from_csv
 
-def add_datetime_to_news(news_list: list[NewsElement]) -> None:
-  for news in news_list:
-    timestamp = pd.to_datetime(news['publishTime'].strip(), errors='coerce', utc=True)
-    news['isotime'] = timestamp.tz_convert('Asia/Bangkok') if pd.notna(timestamp) else pd.NaT
-
 if __name__ == "__main__":
   term = Terminal()
   print(term.clear, end='')
-  fetch_until: datetime.datetime = get_fetch_until(term)
+  fetch_until_datetime: datetime.datetime = get_fetch_until(term)
+  fetch_until: pd.Timestamp = pd.Timestamp(fetch_until_datetime)
   
-  raw_news_list: list[NewsElement] = []
+  raw_news_list: list[FeedElement] = []
   urls: list[str] = [
     'https://www.thairath.co.th/news/society/all-latest',
     'https://www.thairath.co.th/news/politic/all-latest',
@@ -42,25 +36,23 @@ if __name__ == "__main__":
   
   for url in urls:
     print("Fetching from", url)
-    fetch_error, news_from_url = news_fetch(
+    fetch_error, news_from_url = fetch_news(
       url=url,
       fetch_until=fetch_until,
       request_response=request_news_page,
-      parse_response=page_to_news_json_list,
       max_response_bytes=1024*1024
     )
     if fetch_error != NewsFetchError.OK:
       print(term.white_on_red(f'News fetch failed: {fetch_error.name}'))
     raw_news_list.extend(news_from_url)
 
-  add_datetime_to_news(raw_news_list)
+  print(raw_news_list)
   displaying_news_list = pd.DataFrame([
     {
-      'canonical': news['canonical'],
-      'name': news['title'].strip(),
-      'publishTime': news['publishTime'],
+      'canonical': news.url,
+      'name': news.short_text,
       'score': 0,
-      'isotime': news['isotime'],
+      'isotime': news.publishedTime,
       'user_validated_score': False,
     }
     for news in raw_news_list
@@ -70,7 +62,9 @@ if __name__ == "__main__":
   if embedding_error != EmbeddingError.OK:
     print(term.white_on_red(f'Embedding request failed: {embedding_error.name}'))
     raise SystemExit(1)
-    
+  
+  print(displaying_news_list)
+  input()
   print("Training preference predictor...")  
   try:
     predict_scores_for_fetched_news("./news.csv", displaying_news_list, dataframe_from_csv, embedding_columns)
@@ -103,7 +97,7 @@ if __name__ == "__main__":
     return response_text.splitlines()
 
   # Canonical URLs are only used for the Responses API lookup, not saved in news.csv.
-  displaying_news_list = displaying_news_list.drop(columns=['canonical', 'publishTime'])
+  displaying_news_list = displaying_news_list.drop(columns=['canonical'])
   
   with term.cbreak():
     frames_per_second = 2000
