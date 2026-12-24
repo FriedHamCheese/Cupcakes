@@ -8,6 +8,7 @@ from blessed import Terminal
 
 from feed import FeedElement, NewsFetchError
 from fetchers.thairath import fetch_news, request_news_page
+from fetchers.thairath_money import fetch_news as fetch_thairath_money_news
 from openai_tasks import (
   EmbeddingError,
   add_news_embeddings, 
@@ -32,6 +33,13 @@ if __name__ == "__main__":
     'https://www.thairath.co.th/news/politic/all-latest',
     'https://www.thairath.co.th/news/crime/all-latest',
     'https://www.thairath.co.th/news/local/all-latest',
+    #don't have /all-latest
+    #'https://www.thairath.co.th/news/royal/all-latest',
+    #'https://www.thairath.co.th/news/governmentpolicy/all-latest',
+    'https://www.thairath.co.th/news/foreign/all-latest',
+    'https://www.thairath.co.th/news/auto/all-latest'
+    #pretty much thairath money but without the +1 day offset
+    #https://api.thairath.co.th/tr-api/v1.1/thairath-online/load-more?path=futureperfect/articles&key=latest&ts=1797629820000
   ]
   
   for url in urls:
@@ -46,7 +54,20 @@ if __name__ == "__main__":
       print(term.white_on_red(f'News fetch failed: {fetch_error.name}'))
     raw_news_list.extend(news_from_url)
 
-  print(raw_news_list)
+  current_time: pd.Timestamp = pd.Timestamp.now(tz='UTC')
+  print('Fetching from Thairath Money')
+  money_fetch_error: NewsFetchError
+  money_news: list[FeedElement]
+  money_fetch_error, money_news = fetch_thairath_money_news(
+    fetch_until=fetch_until,
+    current_time=current_time,
+    request_response=request_news_page,
+    max_response_bytes=1024 * 1024,
+  )
+  if money_fetch_error != NewsFetchError.OK:
+    print(term.white_on_red(f'Thairath Money fetch failed: {money_fetch_error.name}'))
+  raw_news_list.extend(money_news)
+
   displaying_news_list = pd.DataFrame([
     {
       'canonical': news.url,
@@ -62,9 +83,6 @@ if __name__ == "__main__":
   if embedding_error != EmbeddingError.OK:
     print(term.white_on_red(f'Embedding request failed: {embedding_error.name}'))
     raise SystemExit(1)
-  
-  print(displaying_news_list)
-  input()
   print("Training preference predictor...")  
   try:
     predict_scores_for_fetched_news("./news.csv", displaying_news_list, dataframe_from_csv, embedding_columns)
@@ -104,7 +122,7 @@ if __name__ == "__main__":
     repl_loop(
       term, 
       displaying_news_list, 
-      lambda term : term.inkey(timeout=0.1), 
+      lambda term : term.inkey(timeout=1/frames_per_second), 
       save_news_csv,
       dataframe_from_csv,
       on_query_submit=update_summary,

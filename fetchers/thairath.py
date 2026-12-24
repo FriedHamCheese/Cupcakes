@@ -127,7 +127,6 @@ def fetch_news(
     if not page:
       break
     for item in page:
-      print(item, cutoff)
       news_before_cutoff: bool = item.publishedTime < cutoff
       if news_before_cutoff:
         stop = True
