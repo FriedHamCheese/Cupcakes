@@ -57,6 +57,22 @@ def correct_displaying_news_list_types(
 def dataframe_from_csv(old_news_path: str) -> pd.DataFrame:
   return pd.read_csv(old_news_path)
 
+
+def merge_stored_embeddings(
+  fetched_news: pd.DataFrame,
+  stored_news: pd.DataFrame,
+  embedding_columns: list[str],
+) -> pd.DataFrame:
+  """Attach prior embeddings to fetched stories by exact title match."""
+  stored_columns = [column for column in embedding_columns if column in stored_news.columns]
+  stored_embeddings = stored_news.set_index('name')[stored_columns]
+  stored_embeddings = stored_embeddings.loc[~stored_embeddings.index.duplicated(keep='last')]
+  fetched = fetched_news.set_index('name')
+  fetched_embeddings = fetched.reindex(columns=embedding_columns)
+  stored_aligned = stored_embeddings.reindex(index=fetched.index, columns=embedding_columns)
+  fetched.loc[:, embedding_columns] = fetched_embeddings.combine_first(stored_aligned)
+  return fetched.reset_index()
+
 def save_news_csv(
   path: str, 
   new_news: pd.DataFrame, 

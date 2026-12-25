@@ -21,7 +21,7 @@ from openai_tasks import (
 )
 from ui import get_fetch_until, repl_loop
 from common import clamp, embedding_columns
-from csv_io import save_news_csv, dataframe_from_csv
+from csv_io import save_news_csv, dataframe_from_csv, merge_stored_embeddings
 
 if __name__ == "__main__":
   term = Terminal()
@@ -80,10 +80,22 @@ if __name__ == "__main__":
     }
     for news in raw_news_list
   ])
-  print("Getting embedding vectors of news titles...")
-  embedding_error, displaying_news_list = add_news_embeddings(displaying_news_list, embedding_columns)
-  if embedding_error != EmbeddingError.OK:
-    print(term.white_on_red(f'Embedding request failed: {embedding_error.name}'))
+  try:
+    stored_news = dataframe_from_csv('./news.csv')
+  except FileNotFoundError:
+    stored_news = pd.DataFrame(columns=['name', *embedding_columns])
+  displaying_news_list = merge_stored_embeddings(displaying_news_list, stored_news, embedding_columns)
+  missing_embedding_mask = displaying_news_list[embedding_columns].isna().any(axis=1)
+  missing_embeddings = displaying_news_list.loc[missing_embedding_mask].copy()
+  print(f"Getting embedding vectors for {len(missing_embeddings)} uncached news titles...")
+  if not missing_embeddings.empty:
+    embedding_error, embedded_missing = add_news_embeddings(missing_embeddings, embedding_columns)
+    if embedding_error != EmbeddingError.OK:
+      print(term.white_on_red(f'Embedding request failed: {embedding_error.name}'))
+      raise SystemExit(1)
+    displaying_news_list.loc[embedded_missing.index.tolist(), embedding_columns] = embedded_missing[embedding_columns]
+  if displaying_news_list[embedding_columns].isna().any().any():
+    print(term.white_on_red('Some news embeddings are still missing after lookup and embedding.'))
     raise SystemExit(1)
   print("Training preference predictor...")  
   try:
@@ -120,7 +132,7 @@ if __name__ == "__main__":
     if selection_error != ResponsesAPIError.OK:
       return [f'News selection failed: {selection_error.name}']
     body_error, response_text, body_response_id = request_selected_news_bodies(
-      raw_news_list, selected_urls, client=client, query=query, current_time=current_time,
+      raw_news_list, selected_urls, client=client, query=query,
       previous_response_id=selection_response_id, store=True,
     )
     if body_error != ResponsesAPIError.OK:
