@@ -1,6 +1,7 @@
 from typing import Callable, Any
 from zoneinfo import ZoneInfo
 import datetime
+from openai import OpenAI
 
 import pandas as pd
 import numpy as np
@@ -14,6 +15,7 @@ from openai_tasks import (
   add_news_embeddings, 
   predict_scores_for_fetched_news,
   select_relevant_news_ids,
+  select_relevant_news_ids_from_context,
   request_selected_news_bodies,
   ResponsesAPIError,
 )
@@ -95,23 +97,36 @@ if __name__ == "__main__":
     by=['isotime', 'score'],
     ascending=[False, False],
     kind='stable',
-  )
+  )  
   candidate_news_list = displaying_news_list.copy()
+  client = OpenAI()
+  news_context_error, news_context_response_id = select_relevant_news_ids(
+    candidate_news_list, client=client,
+  )
+  if news_context_error != ResponsesAPIError.OK or news_context_response_id is None:
+    print(term.white_on_red(f'News context setup failed: {news_context_error.name}'))
+    raise SystemExit(1)
+  previous_response_id: list[str | None] = [None]
   print("Getting user summary query...")
   response_lines: list[str] = []
 
   def update_summary(query: str) -> list[str]:
     current_time = datetime.datetime.now().astimezone().isoformat()
-    selection_error, selected_urls = select_relevant_news_ids(
-      candidate_news_list, query=query, current_time=current_time,
+    selection_error, selected_urls, selection_response_id = select_relevant_news_ids_from_context(
+      candidate_news_list, client=client, query=query,
+      previous_response_id=previous_response_id[0] or news_context_response_id, store=True,
+      current_time=current_time,
     )
     if selection_error != ResponsesAPIError.OK:
       return [f'News selection failed: {selection_error.name}']
-    body_error, response_text = request_selected_news_bodies(
-      raw_news_list, selected_urls, query=query, current_time=current_time,
+    body_error, response_text, body_response_id = request_selected_news_bodies(
+      raw_news_list, selected_urls, client=client, query=query, current_time=current_time,
+      previous_response_id=selection_response_id, store=True,
     )
     if body_error != ResponsesAPIError.OK:
+      previous_response_id[0] = selection_response_id
       return [f'Article summary failed: {body_error.name}']
+    previous_response_id[0] = body_response_id
     return response_text.splitlines()
 
   # Canonical URLs are only used for the Responses API lookup, not saved in news.csv.
