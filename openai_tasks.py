@@ -4,7 +4,6 @@ from fetchers.thairath import fetch_news_body
 
 import pandas as pd
 import requests
-from openai import OpenAI
 from sklearn.ensemble import GradientBoostingClassifier
 from sklearn.metrics import f1_score
 
@@ -44,58 +43,92 @@ def get_response_text(response_json: Any) -> str | None:
 
 def select_relevant_news_ids(
   displaying_news_list: pd.DataFrame,
-  query: str = 'Get gas prices and gold prices',
-  current_time: str | None = None,
-  client: Any | None = None,
+  client: Any,
   model: str = 'gpt-6-luna',
-) -> tuple[ResponsesAPIError, list[str]]:
-  """Ask which displayed stories concern gas and gold prices; embeddings are omitted."""
+) -> tuple[ResponsesAPIError, str | None]:
+  """Create a reusable conversation context containing the current news list."""
   if 'canonical' not in displaying_news_list.columns or 'name' not in displaying_news_list.columns:
-    return ResponsesAPIError.RESPONSE_ERROR, []
-  if client is None:
-    try:
-      client = OpenAI()
-    except Exception:
-      return ResponsesAPIError.REQUEST_ERROR, []
-  candidates = displaying_news_list[['canonical', 'name']].to_dict(orient='records')
+    return ResponsesAPIError.RESPONSE_ERROR, None
+  candidates = displaying_news_list.sort_values(
+    ['isotime', 'name'], kind='stable',
+  )[['canonical', 'name', 'isotime']].to_dict(orient='records')
+  for candidate in candidates:
+    isotime = candidate['isotime']
+    if pd.isna(isotime):
+      candidate['isotime'] = None
+    elif hasattr(isotime, 'isoformat'):
+      candidate['isotime'] = isotime.isoformat()
+    else:
+      candidate['isotime'] = str(isotime)
+  try:
+    news_json = json.dumps({'news': candidates}, ensure_ascii=False)
+    news_content: dict[str, Any] = {
+      'type': 'input_text',
+      'text': news_json,
+      'prompt_cache_breakpoint': {'mode': 'explicit'},
+    }
+    response = client.responses.create(
+      model=model,
+      input=[
+        {
+          'role': 'developer', 
+          'content':"""
+          You have the current news list as context. 
+          When asked, identify the canonical URLs of stories requried for user's query. 
+          Return only a JSON object with a "urls" array.
+          """
+        },
+        {'role': 'user', 'content': [news_content]},
+      ],
+      store=True,
+    )
+    return ResponsesAPIError.OK, getattr(response, 'id', None)
+  except Exception:
+    return ResponsesAPIError.RESPONSE_ERROR, None
+
+def select_relevant_news_ids_from_context(
+  displaying_news_list: pd.DataFrame,
+  client: Any,
+  query: str,
+  previous_response_id: str,
+  current_time: str | None = None,
+  model: str = 'gpt-6-luna',
+  store: bool = True,
+) -> tuple[ResponsesAPIError, list[str], str | None]:
+  """Ask which stories in an existing news context match the user preference."""
   if current_time is None:
     current_time = datetime.datetime.now().astimezone().isoformat()
   try:
     response = client.responses.create(
       model=model,
       input=[
-        {'role': 'system', 'content': 'Select news that may help with the user preference. Return only a JSON object with a "urls" array containing the canonical URL strings of matching stories.'},
-        {'role': 'user', 'content': json.dumps({'preference': query, 'current_time': current_time, 'news': candidates}, ensure_ascii=False)},
+        {'role': 'user', 'content': query},
+        {'role': 'system', 'content': f'Current time: {current_time}'}
       ],
       text={'format': {'type': 'json_object'}},
+      previous_response_id=previous_response_id,
+      store=store,
     )
-    response_text = response.output_text
-    parsed = json.loads(response_text) if response_text is not None else None
-    urls = parsed.get('urls') if isinstance(parsed, dict) else parsed
+    parsed = json.loads(response.output_text) if response.output_text is not None else None
+    urls = parsed.get('urls') if isinstance(parsed, dict) else None
     if not isinstance(urls, list) or any(not isinstance(item, str) for item in urls):
-      return ResponsesAPIError.RESPONSE_ERROR, []
+      return ResponsesAPIError.RESPONSE_ERROR, [], getattr(response, 'id', None)
     known_urls = set(displaying_news_list['canonical'].tolist())
-    return ResponsesAPIError.OK, [item for item in urls if item in known_urls]
-  except Exception:
-    return ResponsesAPIError.RESPONSE_ERROR, []
+    return ResponsesAPIError.OK, [item for item in urls if item in known_urls], getattr(response, 'id', None)
+  except Exception as e:
+    return ResponsesAPIError.RESPONSE_ERROR, [], None
 
 def request_selected_news_bodies(
   news_list: list[FeedElement],
   selected_urls: list[str],
+  client: Any,
   query: str = 'Get gas prices and gold prices',
-  current_time: str | None = None,
-  client: Any | None = None,
+  previous_response_id: str | None = None,
   model: str = 'gpt-6-luna',
-) -> tuple[ResponsesAPIError, str]:
+  store: bool = False,
+) -> tuple[ResponsesAPIError, str, str | None]:
   """Send scraped bodies for selected IDs and return the model's response text."""
-  if client is None:
-    try:
-      client = OpenAI()
-    except Exception:
-      return ResponsesAPIError.REQUEST_ERROR, ''
   selected = []
-  if current_time is None:
-    current_time = datetime.datetime.now().astimezone().isoformat()
   selected_url_set = set(selected_urls)
   for item in news_list:
     if item.url not in selected_url_set:
@@ -110,15 +143,17 @@ def request_selected_news_bodies(
       model=model,
       input=[
         {'role': 'system', 'content': 'Summarize information in these articles that may help with the user preference. Keep the summary short, prefer quiet when data is not available.'},
-        {'role': 'user', 'content': json.dumps({'preference': query, 'current_time': current_time, 'articles': selected}, ensure_ascii=False)},
+        {'role': 'user', 'content': json.dumps({'preference': query, 'articles': selected}, ensure_ascii=False)},
       ],
+      previous_response_id=previous_response_id,
+      store=store,
     )
     result = response.output_text
     if result is None:
-      return ResponsesAPIError.RESPONSE_ERROR, ''
-    return ResponsesAPIError.OK, result
-  except Exception:
-    return ResponsesAPIError.RESPONSE_ERROR, ''
+      return ResponsesAPIError.RESPONSE_ERROR, '', getattr(response, 'id', None)
+    return ResponsesAPIError.OK, result, getattr(response, 'id', None)
+  except Exception as e:
+    return ResponsesAPIError.RESPONSE_ERROR, '', None
 
 def get_json_from_request(
   url: str,
@@ -202,10 +237,9 @@ def add_news_embeddings(
 
     vectors.extend(vector for vector in batch_vectors if vector is not None)
 
-  embedded_news = news.merge(
-    pd.DataFrame(vectors, columns=embedding_columns, index=news.index),
-    left_index=True,
-    right_index=True,
+  embedded_news = news.copy()
+  embedded_news.loc[:, embedding_columns] = pd.DataFrame(
+    vectors, columns=embedding_columns, index=news.index,
   )
   return EmbeddingError.OK, embedded_news
 

@@ -1,6 +1,7 @@
 from typing import Callable, Any
 from zoneinfo import ZoneInfo
 import datetime
+from openai import OpenAI
 
 import pandas as pd
 import numpy as np
@@ -14,12 +15,13 @@ from openai_tasks import (
   add_news_embeddings, 
   predict_scores_for_fetched_news,
   select_relevant_news_ids,
+  select_relevant_news_ids_from_context,
   request_selected_news_bodies,
   ResponsesAPIError,
 )
 from ui import get_fetch_until, repl_loop
 from common import clamp, embedding_columns
-from csv_io import save_news_csv, dataframe_from_csv
+from csv_io import save_news_csv, dataframe_from_csv, merge_stored_embeddings
 
 if __name__ == "__main__":
   term = Terminal()
@@ -78,10 +80,22 @@ if __name__ == "__main__":
     }
     for news in raw_news_list
   ])
-  print("Getting embedding vectors of news titles...")
-  embedding_error, displaying_news_list = add_news_embeddings(displaying_news_list, embedding_columns)
-  if embedding_error != EmbeddingError.OK:
-    print(term.white_on_red(f'Embedding request failed: {embedding_error.name}'))
+  try:
+    stored_news = dataframe_from_csv('./news.csv')
+  except FileNotFoundError:
+    stored_news = pd.DataFrame(columns=['name', *embedding_columns])
+  displaying_news_list = merge_stored_embeddings(displaying_news_list, stored_news, embedding_columns)
+  missing_embedding_mask = displaying_news_list[embedding_columns].isna().any(axis=1)
+  missing_embeddings = displaying_news_list.loc[missing_embedding_mask].copy()
+  print(f"Getting embedding vectors for {len(missing_embeddings)} uncached news titles...")
+  if not missing_embeddings.empty:
+    embedding_error, embedded_missing = add_news_embeddings(missing_embeddings, embedding_columns)
+    if embedding_error != EmbeddingError.OK:
+      print(term.white_on_red(f'Embedding request failed: {embedding_error.name}'))
+      raise SystemExit(1)
+    displaying_news_list.loc[embedded_missing.index.tolist(), embedding_columns] = embedded_missing[embedding_columns]
+  if displaying_news_list[embedding_columns].isna().any().any():
+    print(term.white_on_red('Some news embeddings are still missing after lookup and embedding.'))
     raise SystemExit(1)
   print("Training preference predictor...")  
   try:
@@ -95,23 +109,36 @@ if __name__ == "__main__":
     by=['isotime', 'score'],
     ascending=[False, False],
     kind='stable',
-  )
+  )  
   candidate_news_list = displaying_news_list.copy()
+  client = OpenAI()
+  news_context_error, news_context_response_id = select_relevant_news_ids(
+    candidate_news_list, client=client,
+  )
+  if news_context_error != ResponsesAPIError.OK or news_context_response_id is None:
+    print(term.white_on_red(f'News context setup failed: {news_context_error.name}'))
+    raise SystemExit(1)
+  previous_response_id: list[str | None] = [None]
   print("Getting user summary query...")
   response_lines: list[str] = []
 
   def update_summary(query: str) -> list[str]:
     current_time = datetime.datetime.now().astimezone().isoformat()
-    selection_error, selected_urls = select_relevant_news_ids(
-      candidate_news_list, query=query, current_time=current_time,
+    selection_error, selected_urls, selection_response_id = select_relevant_news_ids_from_context(
+      candidate_news_list, client=client, query=query,
+      previous_response_id=previous_response_id[0] or news_context_response_id, store=True,
+      current_time=current_time,
     )
     if selection_error != ResponsesAPIError.OK:
       return [f'News selection failed: {selection_error.name}']
-    body_error, response_text = request_selected_news_bodies(
-      raw_news_list, selected_urls, query=query, current_time=current_time,
+    body_error, response_text, body_response_id = request_selected_news_bodies(
+      raw_news_list, selected_urls, client=client, query=query,
+      previous_response_id=selection_response_id, store=True,
     )
     if body_error != ResponsesAPIError.OK:
+      previous_response_id[0] = selection_response_id
       return [f'Article summary failed: {body_error.name}']
+    previous_response_id[0] = body_response_id
     return response_text.splitlines()
 
   # Canonical URLs are only used for the Responses API lookup, not saved in news.csv.
