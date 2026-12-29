@@ -206,6 +206,7 @@ class NewsWindow(Window):
           row_index = self.state.displaying_news_list[matches].index[0]
           frame = self.state.displaying_news_list
           frame.at[row_index, 'score'] = clamp(int(frame.at[row_index, 'score']) + 1, -1, 1)
+          frame.at[row_index, 'user_validated_score'] = 1
           return True
     if not getattr(key, 'is_sequence', False) and key in ('+', '-'):
       cursor_at_news = 0 <= line_index < len(lines)
@@ -217,6 +218,7 @@ class NewsWindow(Window):
           frame = self.state.displaying_news_list
           delta = 1 if key == '+' else -1
           frame.at[row_index, 'score'] = clamp(int(frame.at[row_index, 'score']) + delta, -1, 1)
+          frame.at[row_index, 'user_validated_score'] = 1
           return True
     return False
 
@@ -271,6 +273,7 @@ def repl_loop(
   save_news_csv: Callable[[str, pd.DataFrame, int, Callable[[str], pd.DataFrame]], None],
   read_old_news: Callable[[str], pd.DataFrame],
   on_query_submit: Callable[[str], list[str]],
+  save_user_preference: Callable[[pd.DataFrame], None],
   ) -> None:
   redraw = True
   
@@ -360,18 +363,12 @@ def repl_loop(
       continue
     pressed_exit_key = not key.is_sequence and key == 'q' and focused_window != WindowFocus.QUERY
     if pressed_exit_key:
+      print(term.clear, flush=True)
+      save_user_preference(displaying_news_list)
       stop_query_worker = True
       displaying_news_list = displaying_news_list.drop(columns='user_validated_score')
-      column_type_mismatches = correct_displaying_news_list_types(
-        displaying_news_list,
-        [column for column in displaying_news_list.columns if column.startswith('embedding_')],
-      )
-      if column_type_mismatches is not None:
-        print(term.white_on_red(f"Cannot save news: {column_type_mismatches.value}"))
-        continue
-      print(term.clear + "Saving...", end='', flush=True)
+      print("Saving...", end='', flush=True)
       save_news_csv('news.csv', displaying_news_list, 128, read_old_news)
-      query_requests.put(None)
       query_worker.join()
       return
     if focused_window == WindowFocus.NEWS:

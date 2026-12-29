@@ -1,8 +1,9 @@
 from typing import Callable, Any
 from zoneinfo import ZoneInfo
 import datetime
-from openai import OpenAI
+import sqlite3
 
+from openai import OpenAI
 import pandas as pd
 import numpy as np
 from blessed import Terminal
@@ -12,8 +13,7 @@ from fetchers.thairath import fetch_news, request_news_page
 from fetchers.thairath_money import fetch_news as fetch_thairath_money_news
 from openai_tasks import (
   EmbeddingError,
-  add_news_embeddings, 
-  predict_scores_for_fetched_news,
+  add_missing_news_embeddings,
   select_relevant_news_ids,
   select_relevant_news_ids_from_context,
   request_selected_news_bodies,
@@ -21,11 +21,50 @@ from openai_tasks import (
 )
 from ui import get_fetch_until, repl_loop
 from common import clamp, embedding_columns
-from csv_io import save_news_csv, dataframe_from_csv, merge_stored_embeddings
+from csv_io import save_news_csv, dataframe_from_csv
+from sql_tasks import insert_new_news_id, load_user_preference, save_user_preference
+
+
+def update_summary(
+  query: str,
+  candidate_news_list: pd.DataFrame,
+  raw_news_list: list[FeedElement],
+  client: OpenAI,
+  news_context_response_id: str,
+  previous_response_id: list[str | None],
+) -> list[str]:
+  current_time = datetime.datetime.now().astimezone().isoformat()
+  selection_error, selected_urls, selection_response_id = select_relevant_news_ids_from_context(
+    candidate_news_list, client=client, query=query,
+    previous_response_id=previous_response_id[0] or news_context_response_id,
+    store=True, current_time=current_time,
+  )
+  if selection_error != ResponsesAPIError.OK:
+    return [f'News selection failed: {selection_error.name}']
+  body_error, response_text, body_response_id = request_selected_news_bodies(
+    raw_news_list, selected_urls, client=client, query=query,
+    previous_response_id=selection_response_id, store=True,
+  )
+  if body_error != ResponsesAPIError.OK:
+    previous_response_id[0] = selection_response_id
+    return [f'Article summary failed: {body_error.name}']
+  previous_response_id[0] = body_response_id
+  return response_text.splitlines()
+
+
+def save_news_sql_state(news: pd.DataFrame, db_connection: sqlite3.Connection) -> None:
+  insert_new_news_id(news, db_connection)
+  save_user_preference(news, user_id=1, db_connection=db_connection)
 
 if __name__ == "__main__":
   term = Terminal()
   print(term.clear, end='')
+  db_connection: sqlite3.Connection = sqlite3.connect("cupcakes.db")
+  DB_CONCURRENCY_ON_SINGLE_CONNECTION = 3
+  if sqlite3.threadsafety != DB_CONCURRENCY_ON_SINGLE_CONNECTION:
+    #idk
+    raise "sqlite3 does not have concurrency protection."
+  
   fetch_until_datetime: datetime.datetime = get_fetch_until(term)
   fetch_until: pd.Timestamp = pd.Timestamp(fetch_until_datetime)
   
@@ -76,7 +115,7 @@ if __name__ == "__main__":
       'name': news.short_text,
       'score': 0,
       'isotime': news.publishedTime,
-      'user_validated_score': False,
+      'user_validated_score': 0,
     }
     for news in raw_news_list
   ])
@@ -84,26 +123,17 @@ if __name__ == "__main__":
     stored_news = dataframe_from_csv('./news.csv')
   except FileNotFoundError:
     stored_news = pd.DataFrame(columns=['name', *embedding_columns])
-  displaying_news_list = merge_stored_embeddings(displaying_news_list, stored_news, embedding_columns)
-  missing_embedding_mask = displaying_news_list[embedding_columns].isna().any(axis=1)
-  missing_embeddings = displaying_news_list.loc[missing_embedding_mask].copy()
-  print(f"Getting embedding vectors for {len(missing_embeddings)} uncached news titles...")
-  if not missing_embeddings.empty:
-    embedding_error, embedded_missing = add_news_embeddings(missing_embeddings, embedding_columns)
-    if embedding_error != EmbeddingError.OK:
-      print(term.white_on_red(f'Embedding request failed: {embedding_error.name}'))
-      raise SystemExit(1)
-    displaying_news_list.loc[embedded_missing.index.tolist(), embedding_columns] = embedded_missing[embedding_columns]
-  if displaying_news_list[embedding_columns].isna().any().any():
+  print("Getting cached and missing embedding vectors...")
+  embedding_error, displaying_news_list = add_missing_news_embeddings(
+    displaying_news_list, stored_news, embedding_columns,
+  )
+  if embedding_error != EmbeddingError.OK:
     print(term.white_on_red('Some news embeddings are still missing after lookup and embedding.'))
     raise SystemExit(1)
-  print("Training preference predictor...")  
-  try:
-    predict_scores_for_fetched_news("./news.csv", displaying_news_list, dataframe_from_csv, embedding_columns)
-  except FileNotFoundError:
-    print(term.white_on_orange("No ./news.csv, defaulting all news to be neutral..."))
-  except Exception as e:
-    print(term.white_on_orange(e, "\ndefaulting all news to be neutral..."))
+  print("Loading user preference scores...")
+  user_preferences = load_user_preference(user_id=1, db_connection=db_connection)
+  user_scores = user_preferences.set_index('name')['score']
+  displaying_news_list['score'] = displaying_news_list['name'].map(user_scores).fillna(0).astype('int64')
     
   displaying_news_list = displaying_news_list.sort_values(
     by=['isotime', 'score'],
@@ -122,25 +152,6 @@ if __name__ == "__main__":
   print("Getting user summary query...")
   response_lines: list[str] = []
 
-  def update_summary(query: str) -> list[str]:
-    current_time = datetime.datetime.now().astimezone().isoformat()
-    selection_error, selected_urls, selection_response_id = select_relevant_news_ids_from_context(
-      candidate_news_list, client=client, query=query,
-      previous_response_id=previous_response_id[0] or news_context_response_id, store=True,
-      current_time=current_time,
-    )
-    if selection_error != ResponsesAPIError.OK:
-      return [f'News selection failed: {selection_error.name}']
-    body_error, response_text, body_response_id = request_selected_news_bodies(
-      raw_news_list, selected_urls, client=client, query=query,
-      previous_response_id=selection_response_id, store=True,
-    )
-    if body_error != ResponsesAPIError.OK:
-      previous_response_id[0] = selection_response_id
-      return [f'Article summary failed: {body_error.name}']
-    previous_response_id[0] = body_response_id
-    return response_text.splitlines()
-
   # Canonical URLs are only used for the Responses API lookup, not saved in news.csv.
   displaying_news_list = displaying_news_list.drop(columns=['canonical'])
   
@@ -152,5 +163,9 @@ if __name__ == "__main__":
       lambda term : term.inkey(timeout=1/frames_per_second), 
       save_news_csv,
       dataframe_from_csv,
-      on_query_submit=update_summary,
+      on_query_submit=lambda query: update_summary(
+        query, candidate_news_list, raw_news_list, client,
+        news_context_response_id, previous_response_id,
+      ),
+      save_user_preference=lambda news: save_news_sql_state(news, db_connection),
     )
