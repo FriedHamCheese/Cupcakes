@@ -3,6 +3,8 @@ pandas
 mypy
 openai
 scikit-learn
+skl2onnx
 certifi
 requests
 bs4
+packaging

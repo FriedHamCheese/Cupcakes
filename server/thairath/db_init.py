@@ -43,6 +43,15 @@ def main():
       );
     """)    
     
+    db_connection.execute("""
+      CREATE TABLE UserNewsPreference(
+        news_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        score TINYINT NOT NULL,
+        CONSTRAINT prikey PRIMARY KEY (news_id, user_id)
+      );
+    """)
+    
     db_connection.commit()
   except Exception as e:
     db_connection.rollback()

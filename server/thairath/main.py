@@ -110,8 +110,23 @@ def feed_elements_from_frame(news_frame: pd.DataFrame) -> list[FeedElement]:
     for index, row in news_frame.iterrows()
   ]
 
-@app.route('/feed-raw')
-def get_feed():
+@app.route('/feedelements')
+def get_feedelements():
+    refresh_cached_news_if_stale(cached_news_table)
+    with cached_news_table.mutex:
+      rows = cached_news_table.displaying_news_list.to_dict(orient='records')
+    return [
+      {
+        'id': row['id'],
+        'shortText': row['name'],
+        'url': row['canonical'],
+        'publishedTime': int(row['isotime'].timestamp()),
+      }
+      for row in rows
+    ]
+    
+@app.route('/feeds')
+def get_feeds():
     refresh_cached_news_if_stale(cached_news_table)
     with cached_news_table.mutex:
       rows = cached_news_table.displaying_news_list.to_dict(orient='records')
@@ -184,6 +199,7 @@ def get_summary():
     )
     if selection_error != ResponsesAPIError.OK or selection_response_id is None:
       return flask.jsonify({'error': selection_error.name}), 502
+    #oh yea don't forget to cache news bodies and escape html so thairath isn't ddos'ed
     selected_news = feed_elements_from_frame(cached_news_table.displaying_news_list)
 
   summary_error, summary, response_id = request_selected_news_bodies(

@@ -1,12 +1,9 @@
-from common import clamp, embedding_dimensions
+from common import embedding_dimensions
 from feed import FeedElement
-from thairath import fetch_news_body
-#from csv_io import merge_stored_embeddings
 
 import pandas as pd
 import requests
 from sklearn.ensemble import GradientBoostingClassifier
-from sklearn.metrics import f1_score
 
 from typing import Callable, Any
 from enum import Enum
@@ -120,24 +117,6 @@ def select_relevant_news_ids_from_context(
     return ResponsesAPIError.OK, [item for item in urls if item in known_urls], getattr(response, 'id', None)
   except Exception as e:
     return ResponsesAPIError.RESPONSE_ERROR, [], None
-
-def add_missing_news_embeddings(
-  fetched_news: pd.DataFrame,
-  stored_news: pd.DataFrame,
-  embedding_columns: list[str],
-) -> tuple[EmbeddingError, pd.DataFrame]:
-  """Reuse stored vectors and request vectors only for titles without them."""
-  displaying_news_list = merge_stored_embeddings(fetched_news, stored_news, embedding_columns)
-  missing_mask = displaying_news_list[embedding_columns].isna().any(axis=1)
-  missing_embeddings = displaying_news_list.loc[missing_mask].copy()
-  if not missing_embeddings.empty:
-    embedding_error, embedded_missing = add_news_embeddings(missing_embeddings, embedding_columns)
-    if embedding_error != EmbeddingError.OK:
-      return embedding_error, displaying_news_list
-    displaying_news_list.loc[embedded_missing.index, embedding_columns] = embedded_missing[embedding_columns]
-  if displaying_news_list[embedding_columns].isna().any().any():
-    return EmbeddingError.RESPONSE_DATA_ERROR, displaying_news_list
-  return EmbeddingError.OK, displaying_news_list
 
 def request_selected_news_bodies(
   news_list: list[FeedElement],
