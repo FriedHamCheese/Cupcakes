@@ -1,1 +1,3 @@
 draft.txt
+*.db
+/server/thairath/__pycache__

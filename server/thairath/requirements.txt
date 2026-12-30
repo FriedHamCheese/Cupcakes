@@ -1,0 +1,8 @@
+flask
+pandas
+mypy
+openai
+scikit-learn
+certifi
+requests
+bs4
