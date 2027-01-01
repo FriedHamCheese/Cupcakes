@@ -348,7 +348,7 @@ def get_summary():
     row is not None
     and row[0] is not None
     and row[1] is not None
-    and now.timestamp() - float(row[1]) <= 30
+    and now.timestamp() - float(row[1]) <= 120
   )
   previous_response_id = row[0] if conversation_is_fresh else None
 
