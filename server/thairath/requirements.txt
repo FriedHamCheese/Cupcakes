@@ -1,0 +1,12 @@
+flask
+pandas
+numpy
+mypy
+openai
+scikit-learn
+skl2onnx
+onnxruntime
+certifi
+requests
+bs4
+packaging

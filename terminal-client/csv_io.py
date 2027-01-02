@@ -80,11 +80,14 @@ def save_news_csv(
   read_old_news: Callable[[str], pd.DataFrame],
   write_dataframe: Callable[[pd.DataFrame, str], None] = lambda dataframe, path: dataframe.to_csv(path, index=False),
 ) -> pd.DataFrame:
+  new_news = new_news.drop(columns=['score'], errors='ignore')
   try:
     old_news: pd.DataFrame = read_old_news(path)
   except FileNotFoundError:
     write_dataframe(new_news, path)
     return new_news
+
+  old_news = old_news.drop(columns=['score'], errors='ignore')
 
   if set(old_news.columns) != set(new_news.columns):
     raise ValueError(
@@ -96,7 +99,7 @@ def save_news_csv(
 
   for _, news in new_news.iterrows():
     matching_old_news = old_news['name'] == news['name']
-    if matching_old_news.any() and pd.notna(news['score']):
+    if matching_old_news.any():
       old_news.loc[matching_old_news, new_news.columns] = news[new_news.columns].to_numpy()
 
   new_only: pd.DataFrame = new_news[~new_news['name'].isin(old_news['name'])].drop_duplicates('name', keep='last')

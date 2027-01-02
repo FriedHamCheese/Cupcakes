@@ -1,4 +1,5 @@
-news.csv
-/__pycache__
-/fetchers/__pycache__
-/draft.txt
+draft.txt
+*.db
+/server/thairath/__pycache__
+/server/thairath/user_predictor_models
+server/thairath/news_embeddings.csv

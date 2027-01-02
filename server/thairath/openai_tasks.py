@@ -1,11 +1,9 @@
-from common import clamp, embedding_dimensions
+from common import embedding_dimensions
 from feed import FeedElement
-from fetchers.thairath import fetch_news_body
 
 import pandas as pd
 import requests
 from sklearn.ensemble import GradientBoostingClassifier
-from sklearn.metrics import f1_score
 
 from typing import Callable, Any
 from enum import Enum
@@ -41,9 +39,10 @@ def get_response_text(response_json: Any) -> str | None:
   except (KeyError, TypeError):
     return None
 
-def select_relevant_news_ids(
+def prewarm_conversation(
   displaying_news_list: pd.DataFrame,
   client: Any,
+  prewarm: bool = True,
   model: str = 'gpt-6-luna',
 ) -> tuple[ResponsesAPIError, str | None]:
   """Create a reusable conversation context containing the current news list."""
@@ -73,14 +72,15 @@ def select_relevant_news_ids(
         {
           'role': 'developer', 
           'content':"""
-          You have the current news list as context. 
-          When asked, identify the canonical URLs of stories requried for user's query. 
+          You have the current news list as context.
+          When asked, identify the canonical URLs of stories required for the user's query.
           Return only a JSON object with a "urls" array.
           """
         },
         {'role': 'user', 'content': [news_content]},
       ],
       store=True,
+      prompt_cache_options={'prewarm': prewarm},
     )
     return ResponsesAPIError.OK, getattr(response, 'id', None)
   except Exception:
@@ -124,10 +124,13 @@ def request_selected_news_bodies(
   client: Any,
   query: str = 'Get gas prices and gold prices',
   previous_response_id: str | None = None,
+  current_time: str | None = None,
   model: str = 'gpt-6-luna',
   store: bool = False,
 ) -> tuple[ResponsesAPIError, str, str | None]:
   """Send scraped bodies for selected IDs and return the model's response text."""
+  if current_time is None:
+    current_time = datetime.datetime.now().astimezone().isoformat()
   selected = []
   selected_url_set = set(selected_urls)
   for item in news_list:
@@ -143,7 +146,11 @@ def request_selected_news_bodies(
       model=model,
       input=[
         {'role': 'system', 'content': 'Summarize information in these articles that may help with the user preference. Keep the summary short, prefer quiet when data is not available.'},
-        {'role': 'user', 'content': json.dumps({'preference': query, 'articles': selected}, ensure_ascii=False)},
+        {'role': 'user', 'content': json.dumps({
+          'preference': query,
+          'current_time': current_time,
+          'articles': selected,
+        }, ensure_ascii=False)},
       ],
       previous_response_id=previous_response_id,
       store=store,
@@ -258,8 +265,10 @@ def predict_scores_for_fetched_news(
   """
   old_news: pd.DataFrame = read_old_news(old_news_path)
   old_news = old_news.drop(columns=["name", "isotime"])
-  X: pd.DataFrame = old_news.loc[:, [column.startswith("embedding_") for column in old_news.columns]]
+  X: pd.DataFrame = old_news.loc[:, [column.startswith("embed_") for column in old_news.columns]]
   if list(X.columns) != embedding_columns:
+    print(X.columns)
+    print(embedding_columns)
     raise ValueError(f"Embedding vector dimension does not match with expected {len(embedding_columns)} dimensions")
   
   y: pd.Series[int] = old_news["score"]
@@ -272,5 +281,5 @@ def predict_scores_for_fetched_news(
     #This is when old news all have same scores, it's ok
     return
   displaying_news_list["score"] = gradboost.predict(
-    displaying_news_list.loc[:, [column.startswith("embedding_") for column in displaying_news_list.columns]]
+    displaying_news_list.loc[:, [column.startswith("embed_") for column in displaying_news_list.columns]]
   )
